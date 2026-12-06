@@ -12,6 +12,14 @@ frappe.ui.form.on('Work Report', {
             }).addClass('btn-primary');
         }
 
+        // Price Manager: correct part prices on an already submitted report
+        if (frm.doc.docstatus === 1 && frm.doc.parts_used && frm.doc.parts_used.length > 0
+            && frappe.user.has_role('Price Manager')) {
+            frm.add_custom_button(__('💲 Update Part Prices'), function () {
+                update_part_prices(frm);
+            });
+        }
+
         // Add PDF buttons
         if (!frm.is_new()) {
             frm.add_custom_button(__('📄 Generate PDF'), function () {
@@ -166,6 +174,66 @@ function calculate_total_hours(frm) {
         frm.set_value('total_hours', (diff_minutes / 60).toFixed(2));
         frm.set_value('total_hours_display', `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`);
     }
+}
+
+function update_part_prices(frm) {
+    let currency = frappe.boot.sysdefaults.currency || '';
+    let html = `<table class="table table-bordered" style="margin-bottom:0">
+        <thead><tr>
+            <th>${__('Part Number')}</th>
+            <th style="width:70px">${__('Qty')}</th>
+            <th style="width:150px">${__('Unit Price')}</th>
+            <th style="width:130px">${__('Line Total')}</th>
+        </tr></thead><tbody>`;
+
+    (frm.doc.parts_used || []).forEach(function (row) {
+        html += `<tr>
+            <td>${frappe.utils.escape_html(row.part_number || row.part || '')}</td>
+            <td>${row.quantity_used || 0}</td>
+            <td><input type="number" step="0.01" min="0" class="form-control input-sm price-input"
+                data-row="${row.name}" data-qty="${row.quantity_used || 0}"
+                value="${flt(row.unit_price, 2)}"></td>
+            <td class="line-total">${format_currency(row.line_total || 0, currency)}</td>
+        </tr>`;
+    });
+    html += '</tbody></table>';
+
+    let d = new frappe.ui.Dialog({
+        title: __('Update Part Prices — {0}', [frm.doc.name]),
+        size: 'large',
+        fields: [{ fieldtype: 'HTML', fieldname: 'price_table', options: html }],
+        primary_action_label: __('Save Prices'),
+        primary_action: function () {
+            let prices = [];
+            d.$wrapper.find('.price-input').each(function () {
+                prices.push({ row: $(this).attr('data-row'), unit_price: flt($(this).val(), 2) });
+            });
+            frappe.call({
+                method: 'arrow.arrow_aviation_mx.doctype.work_report.work_report.update_part_prices',
+                args: { work_report: frm.doc.name, prices: prices },
+                freeze: true,
+                freeze_message: __('Saving prices...'),
+                callback: function (r) {
+                    let res = r.message || {};
+                    let n = (res.updated || []).length;
+                    frappe.show_alert({
+                        message: n ? __('{0} part prices updated', [n]) : __('No price changed'),
+                        indicator: n ? 'green' : 'blue'
+                    });
+                    d.hide();
+                    frm.reload_doc();
+                }
+            });
+        }
+    });
+
+    d.$wrapper.on('input', '.price-input', function () {
+        let qty = flt($(this).attr('data-qty'));
+        let total = flt($(this).val(), 2) * qty;
+        $(this).closest('tr').find('.line-total').text(format_currency(total, currency));
+    });
+
+    d.show();
 }
 
 function generate_pdf(frm) {
