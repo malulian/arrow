@@ -240,14 +240,34 @@ class WorkReport(Document):
 		
 		# Build parts table
 		parts_html = ""
+		unpriced = []
 		for part in self.parts_used:
+			unit_price = part.unit_price or 0
+			qty = part.quantity_used or 0
+			line_total = part.line_total or (unit_price * qty)
+			if not unit_price:
+				unpriced.append(part.part_number or part.part or "N/A")
 			parts_html += f"""
 			<tr>
 				<td>{part.part_number or 'N/A'}</td>
-				<td>{part.quantity_used}</td>
+				<td>{qty}</td>
+				<td>{self.money(unit_price)}</td>
+				<td>{self.money(line_total)}</td>
 			</tr>
 			"""
-		
+
+		# Only ask accounting to update prices when something is actually unpriced:
+		# the old unconditional line nagged on every single report, including the
+		# ones whose parts were already priced from inventory.
+		price_note = ""
+		if unpriced:
+			price_note = (
+				"<p><b>Parts still without a price:</b> "
+				+ ", ".join(unpriced)
+				+ ".<br>Please update part prices for accounting "
+				+ "(Price Manager can correct them on the submitted report).</p>"
+			)
+
 		subject = f"Work Report {self.name} - Parts Used on {self.aircraft}"
 		message = f"""
 		<h3>Work Report with Parts Used</h3>
@@ -262,11 +282,11 @@ class WorkReport(Document):
 		
 		<h4>Parts Used:</h4>
 		<table border="1" cellpadding="5" style="border-collapse: collapse;">
-			<tr><th>Part Number</th><th>Quantity</th></tr>
+			<tr><th>Part Number</th><th>Quantity</th><th>Unit Price</th><th>Line Total</th></tr>
 			{parts_html}
 		</table>
 		
-		<p>Please update part prices for accounting.</p>
+		{price_note}
 		<p><a href="{frappe.utils.get_url_to_form('Work Report', self.name)}">Click here to view report</a></p>
 		"""
 		
@@ -819,3 +839,73 @@ def fix_inventory_for_submitted_reports(submit_drafts=False):
 		'total_reports_checked': len(all_reports),
 		'errors': errors
 	}
+
+
+@frappe.whitelist()
+def update_part_prices(work_report, prices):
+	"""Correct part prices on a Work Report from the report form.
+
+	`prices` is a JSON list of {"row": <Work Report Part name>, "unit_price": <number>}.
+
+	Why a row-level API instead of an editable grid cell on a submitted report:
+	the parts table itself is not `allow_on_submit`, so Frappe keeps the grid
+	read-only after submission; flipping the table to allow-on-submit would also
+	enable adding/removing part rows on a submitted report, and those rows are
+	never deducted from inventory. This keeps the change to the price and the
+	line total, and records a Comment so accounting can audit who set what.
+	"""
+	roles = set(frappe.get_roles())
+	if not (roles & {"Price Manager", "System Manager"}):
+		frappe.throw("Only a Price Manager can update part prices.", frappe.PermissionError)
+
+	doc = frappe.get_doc("Work Report", work_report)
+	if doc.docstatus == 2:
+		frappe.throw(f"Work Report {doc.name} is cancelled - prices cannot be changed.")
+
+	if isinstance(prices, str):
+		prices = frappe.parse_json(prices)
+	prices = prices or []
+
+	rows = {row.name: row for row in doc.parts_used}
+	updated = []
+	for entry in prices:
+		entry = entry or {}
+		row = rows.get(entry.get("row"))
+		if not row:
+			continue
+		try:
+			unit_price = round(float(entry.get("unit_price") or 0), 2)
+		except (TypeError, ValueError):
+			frappe.throw(f"Invalid price for {row.part_number or row.part}: {entry.get('unit_price')!r}")
+		if unit_price < 0:
+			frappe.throw(f"Price for {row.part_number or row.part} cannot be negative.")
+
+		qty = float(row.quantity_used or 0)
+		line_total = round(unit_price * qty, 2)
+		old_price = float(row.unit_price or 0)
+		if unit_price == old_price and line_total == float(row.line_total or 0):
+			continue
+
+		# Direct child-row write: the field is allow_on_submit, but the parent
+		# save path would re-run the whole document (and its stock guards) for a
+		# price correction.
+		frappe.db.set_value(
+			"Work Report Part",
+			row.name,
+			{"unit_price": unit_price, "line_total": line_total},
+		)
+		updated.append({
+			"row": row.name,
+			"part_number": row.part_number or row.part,
+			"from": old_price,
+			"to": unit_price,
+			"line_total": line_total,
+		})
+
+	if updated:
+		summary = "; ".join(
+			f"{u['part_number']}: {u['from']:.2f} -> {u['to']:.2f}" for u in updated
+		)
+		doc.add_comment("Comment", text=f"Part prices updated: {summary}")
+
+	return {"success": True, "updated": updated, "currency": doc.get_currency()}
